@@ -9,12 +9,23 @@ import tomllib
 
 SOURCE_SHA = "bdc27d093bc32f52ddf5bba73147e226b156075d"
 LOCK_SHA = "6e38cdc7afb7c6c6e6aa8908a743c32a252cc7eb727c971c2cff11357bb072b3"
+TRAFFIC_STATUS_SHA = "68298e44ac9f9a0fe14ac57991691b35a52866081a3f5ee25e7bd1e34d3a328d"
 TARGET = "mipsel-unknown-linux-musl"
 
 
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def with_no_ffi_record(source):
+    # v0.5.4 calls record() even without the optional C statistics callback.
+    require(hashlib.sha256(source).hexdigest() == TRAFFIC_STATUS_SHA, "traffic_status.rs SHA-256 mismatch")
+    anchor = b'#[cfg(feature = "ffi")]\npub(crate) fn record('
+    require(source.count(anchor) == 1, "pinned FFI record anchor missing/ambiguous")
+    fallback = (b'#[cfg(not(feature = "ffi"))]\n#[inline]\n'
+                b'pub(crate) fn record(_tx: usize, _rx: usize) {}\n\n')
+    return source.replace(anchor, fallback + anchor, 1)
 
 
 def prepare(src):
@@ -31,6 +42,8 @@ def prepare(src):
     for old, new in changes.items():
         require(manifest.count(old) == 1, "pinned manifest anchor missing/ambiguous")
         manifest = manifest.replace(old, new)
+    traffic = src / "src" / "traffic_status.rs"
+    traffic.write_bytes(with_no_ffi_record(traffic.read_bytes()))
     (src / "Cargo.toml").write_text(manifest, encoding="utf-8", newline="\n")
     shutil.copyfile(Path(__file__).with_name("client.rs"), src / "bin" / "client.rs")
 

@@ -41,6 +41,37 @@ class AbiTests(unittest.TestCase):
     def test_entry_not_executable(self): self.bad(76, "<I", 4)
 
 
+class TrafficStatusTests(unittest.TestCase):
+    ffi = (b'#[cfg(feature = "ffi")]\n'
+           b'pub(crate) fn record(tx: usize, rx: usize) { report(tx, rx); }\n')
+
+    def pin(self, source):
+        return patch.object(guard, "TRAFFIC_STATUS_SHA", hashlib.sha256(source).hexdigest())
+
+    def test_only_insert_mutually_exclusive_noop(self):
+        prefix, suffix = b"// header\n", b"\n// other items\n"
+        source = prefix + self.ffi + suffix
+        stub = (b'#[cfg(not(feature = "ffi"))]\n#[inline]\n'
+                b'pub(crate) fn record(_tx: usize, _rx: usize) {}\n\n')
+        with self.pin(source):
+            self.assertEqual(guard.with_no_ffi_record(source), prefix + stub + self.ffi + suffix)
+
+    def test_drift_with_intact_anchor_is_rejected(self):
+        with self.pin(self.ffi), self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            guard.with_no_ffi_record(self.ffi + b"// drift\n")
+
+    def test_second_application_is_rejected(self):
+        with self.pin(self.ffi):
+            applied = guard.with_no_ffi_record(self.ffi)
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                guard.with_no_ffi_record(applied)
+
+    def test_missing_or_ambiguous_anchor_is_rejected(self):
+        for source in (b"// no record\n", self.ffi * 2):
+            with self.subTest(source=source), self.pin(source), self.assertRaisesRegex(ValueError, "anchor"):
+                guard.with_no_ffi_record(source)
+
+
 class DependencyTests(unittest.TestCase):
     def test_lock_and_provider_guards(self):
         base = '[[package]]\nname="ring"\nversion="1"\nsource="registry+test"\nchecksum="one"\n'
