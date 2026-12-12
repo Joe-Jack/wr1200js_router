@@ -55,16 +55,20 @@ if [[ $libunwind != libunwind.a && $libunwind == "$work/sdk"/* && -f $libunwind 
 elif [[ -f "$sysroot/lib/rustlib/src/rust/src/llvm-project/libunwind/src/UnwindLevel1.c" ]]; then
     # The pinned rust-src ships LLVM libunwind; no host libunwind.
     unwind_src="$sysroot/lib/rustlib/src/rust/src/llvm-project/libunwind"
-    unwind_dir="$work/unwind"; unwind_obj="$work/unwind-obj"; unwind_cc="$gcc"; unwind_lang=c
-    case $gcc in *musl*) ;; *) unwind_cc=$prefix-g++; unwind_lang=c++ ;; esac
-    # Same sources and flags as Rust bootstrap. -x is one argument, and NDEBUG
-    # keeps the debug log externs in config.h C-valid.
-    unwind_cflags=(-x "$unwind_lang" -std=c99 -O3 -DNDEBUG -funwind-tables -fstrict-aliasing
+    unwind_dir="$work/unwind"; unwind_obj="$work/unwind-obj";     # libunwind.cpp is C++; the SDK ships cc1plus and the C++ headers. Every
+    # translation unit gets its own language and standard.
+    unwind_cc=$prefix-g++
+    [[ -x $unwind_cc ]] || { echo 'The MT7621 SDK has no C++ compiler for libunwind.cpp' >&2; exit 1; }
+    unwind_cflags=(-O3 -DNDEBUG -funwind-tables -fstrict-aliasing
         -fvisibility=hidden -fno-exceptions -fno-rtti -D_LIBUNWIND_DISABLE_VISIBILITY_ANNOTATIONS
         -D_LIBUNWIND_IS_NATIVE_ONLY=1 -I "$unwind_src/include" -march=mips32r2 -mabi=32
         -msoft-float -mno-mips16)
     for src in Unwind-sjlj.c UnwindLevel1-gcc-ext.c UnwindLevel1.c UnwindRegistersRestore.S UnwindRegistersSave.S Unwind-EHABI.cpp Unwind-seh.cpp libunwind.cpp; do
-        case $src in *.S) objflags=(-x assembler-with-cpp) ;; *) objflags=("${unwind_cflags[@]}") ;; esac
+        case $src in
+            *.S) objflags=(-x assembler-with-cpp) ;;
+            *.c) objflags=(-x c -std=c99) ;;
+            *) objflags=(-x c++ -std=c++17) ;;
+        esac
         "$unwind_cc" "${objflags[@]}" -c "$unwind_src/src/$src" -o "$unwind_obj/${src%.*}.o"
     done
     "$prefix-ar" rcs "$unwind_dir/libunwind.a" "$unwind_obj"/*.o
