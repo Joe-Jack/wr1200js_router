@@ -55,15 +55,17 @@ if [[ $libunwind != libunwind.a && $libunwind == "$work/sdk"/* && -f $libunwind 
 elif [[ -f "$sysroot/lib/rustlib/src/rust/src/llvm-project/libunwind/src/UnwindLevel1.c" ]]; then
     # The pinned rust-src ships LLVM libunwind; no host libunwind.
     unwind_src="$sysroot/lib/rustlib/src/rust/src/llvm-project/libunwind"
-    unwind_dir="$work/unwind"; unwind_obj="$work/unwind-obj"; unwind_lang="-x c++"
-    "$gcc" -dumpmachine | grep -q musl && unwind_lang="-x c"
-    # Same sources/flags as Rust bootstrap. NDEBUG keeps the debug log externs
-    # in config.h C-valid; SEH/EHABI files are empty on MIPS by their own guards.
+    unwind_dir="$work/unwind"; unwind_obj="$work/unwind-obj"; unwind_cc="$gcc"; unwind_lang=c
+    case $gcc in *musl*) ;; *) unwind_cc=$prefix-g++; unwind_lang=c++ ;; esac
+    # Same sources and flags as Rust bootstrap. -x is one argument, and NDEBUG
+    # keeps the debug log externs in config.h C-valid.
+    unwind_cflags=(-x "$unwind_lang" -std=c99 -O3 -DNDEBUG -funwind-tables -fstrict-aliasing
+        -fvisibility=hidden -fno-exceptions -fno-rtti -D_LIBUNWIND_DISABLE_VISIBILITY_ANNOTATIONS
+        -D_LIBUNWIND_IS_NATIVE_ONLY=1 -I "$unwind_src/include" -march=mips32r2 -mabi=32
+        -msoft-float -mno-mips16)
     for src in Unwind-sjlj.c UnwindLevel1-gcc-ext.c UnwindLevel1.c UnwindRegistersRestore.S UnwindRegistersSave.S Unwind-EHABI.cpp Unwind-seh.cpp libunwind.cpp; do
-        case $src in *.S) lang=-x\ assembler-with-cpp ;; *.c) lang=-x\ c ;; *) lang=$unwind_lang ;; esac
-        "$gcc" $lang -std=c99 -O3 -DNDEBUG -funwind-tables -fstrict-aliasing -fvisibility=hidden -fno-exceptions -fno-rtti \
-            -D_LIBUNWIND_DISABLE_VISIBILITY_ANNOTATIONS -D_LIBUNWIND_IS_NATIVE_ONLY=1 \
-            -I "$unwind_src/include" -march=mips32r2 -mabi=32 -msoft-float -mno-mips16 -c "$unwind_src/src/$src" -o "$unwind_obj/${src%.*}.o"
+        case $src in *.S) objflags=(-x assembler-with-cpp) ;; *) objflags=("${unwind_cflags[@]}") ;; esac
+        "$unwind_cc" "${objflags[@]}" -c "$unwind_src/src/$src" -o "$unwind_obj/${src%.*}.o"
     done
     "$prefix-ar" rcs "$unwind_dir/libunwind.a" "$unwind_obj"/*.o
     "$prefix-ar" t "$unwind_dir/libunwind.a" > "$bundle/unwind-members.txt"
