@@ -55,7 +55,8 @@ if [[ $libunwind != libunwind.a && $libunwind == "$work/sdk"/* && -f $libunwind 
 elif [[ -f "$sysroot/lib/rustlib/src/rust/src/llvm-project/libunwind/src/UnwindLevel1.c" ]]; then
     # The pinned rust-src ships LLVM libunwind; no host libunwind.
     unwind_src="$sysroot/lib/rustlib/src/rust/src/llvm-project/libunwind"
-    unwind_dir="$work/unwind"; unwind_obj="$work/unwind-obj";     # libunwind.cpp is C++; the SDK ships cc1plus and the C++ headers. Every
+    unwind_dir="$work/unwind"; unwind_obj="$work/unwind-obj"
+    # libunwind.cpp is C++; the SDK ships cc1plus and the C++ headers. Every
     # translation unit gets its own language and standard.
     unwind_cc=$prefix-g++
     [[ -x $unwind_cc ]] || { echo 'The MT7621 SDK has no C++ compiler for libunwind.cpp' >&2; exit 1; }
@@ -69,7 +70,7 @@ elif [[ -f "$sysroot/lib/rustlib/src/rust/src/llvm-project/libunwind/src/UnwindL
             *.c) objflags=(-x c -std=c99) ;;
             *) objflags=(-x c++ -std=c++17) ;;
         esac
-        "$unwind_cc" "${objflags[@]}" -c "$unwind_src/src/$src" -o "$unwind_obj/${src%.*}.o"
+        "$unwind_cc" "${unwind_cflags[@]}" "${objflags[@]}" -c "$unwind_src/src/$src" -o "$unwind_obj/${src%.*}.o"
     done
     "$prefix-ar" rcs "$unwind_dir/libunwind.a" "$unwind_obj"/*.o
     "$prefix-ar" t "$unwind_dir/libunwind.a" > "$bundle/unwind-members.txt"
