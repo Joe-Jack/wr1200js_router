@@ -57,9 +57,11 @@ elif [[ -f "$sysroot/lib/rustlib/src/rust/src/llvm-project/libunwind/src/UnwindL
     unwind_src="$sysroot/lib/rustlib/src/rust/src/llvm-project/libunwind"
     unwind_dir="$work/unwind"; unwind_obj="$work/unwind-obj"; unwind_lang="-x c++"
     "$gcc" -dumpmachine | grep -q musl && unwind_lang="-x c"
+    # Same sources/flags as Rust bootstrap. NDEBUG keeps the debug log externs
+    # in config.h C-valid; SEH/EHABI files are empty on MIPS by their own guards.
     for src in Unwind-sjlj.c UnwindLevel1-gcc-ext.c UnwindLevel1.c UnwindRegistersRestore.S UnwindRegistersSave.S Unwind-EHABI.cpp Unwind-seh.cpp libunwind.cpp; do
         case $src in *.S) lang=-x\ assembler-with-cpp ;; *.c) lang=-x\ c ;; *) lang=$unwind_lang ;; esac
-        "$gcc" $lang -std=c99 -O3 -funwind-tables -fstrict-aliasing -fvisibility=hidden -fno-exceptions -fno-rtti \
+        "$gcc" $lang -std=c99 -O3 -DNDEBUG -funwind-tables -fstrict-aliasing -fvisibility=hidden -fno-exceptions -fno-rtti \
             -D_LIBUNWIND_DISABLE_VISIBILITY_ANNOTATIONS -D_LIBUNWIND_IS_NATIVE_ONLY=1 \
             -I "$unwind_src/include" -march=mips32r2 -mabi=32 -msoft-float -mno-mips16 -c "$unwind_src/src/$src" -o "$unwind_obj/${src%.*}.o"
     done
