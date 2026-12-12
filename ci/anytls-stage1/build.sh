@@ -8,7 +8,7 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 : "${GITHUB_WORKSPACE:?requires the checked out recipe}"
 work=$(mktemp -d "$RUNNER_TEMP/wr1200js-anytls.XXXXXXXX")
 bundle="$work/bundle"
-mkdir "$bundle" "$work/sdk" "$work/staging"
+mkdir "$bundle" "$work/sdk" "$work/staging" "$work/unwind" "$work/unwind-obj"
 out="$GITHUB_WORKSPACE/stage1-out"
 [[ ! -e "$out" ]] || { echo 'Refusing to overwrite an earlier result' >&2; exit 1; }
 crate_sha=76b9817bd9d86ec695ac462bc0d454ec5014cc2ad130f1ee73fcf68267cbe6e8
@@ -46,10 +46,55 @@ export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-C target-feature=+crt-
 export CARGO_TARGET_DIR="$work/target" CARGO_PROFILE_RELEASE_PANIC=abort
 export CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 export CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_INCREMENTAL=0
+rustup toolchain install "$nightly" --profile minimal --component rust-src
+sysroot=$(rustup run "$nightly" rustc --print sysroot)
+libunwind=$("$gcc" -print-file-name=libunwind.a)
+if [[ $libunwind != libunwind.a && $libunwind == "$work/sdk"/* && -f $libunwind ]]; then
+    python3 "$here/guard.py" elf "$libunwind" > /dev/null
+    unwind_dir=${libunwind%/*}; unwind_kind=sdk
+elif [[ -f "$sysroot/lib/rustlib/src/rust/src/llvm-project/libunwind/src/UnwindLevel1.c" ]]; then
+    # The pinned rust-src ships LLVM libunwind; no host libunwind.
+    unwind_src="$sysroot/lib/rustlib/src/rust/src/llvm-project/libunwind"
+    unwind_dir="$work/unwind"; unwind_obj="$work/unwind-obj"; unwind_lang="-x c++"
+    "$gcc" -dumpmachine | grep -q musl && unwind_lang="-x c"
+    for src in Unwind-sjlj.c UnwindLevel1-gcc-ext.c UnwindLevel1.c UnwindRegistersRestore.S UnwindRegistersSave.S Unwind-EHABI.cpp Unwind-seh.cpp libunwind.cpp; do
+        case $src in *.S) lang=-x\ assembler-with-cpp ;; *.c) lang=-x\ c ;; *) lang=$unwind_lang ;; esac
+        "$gcc" $lang -std=c99 -O3 -funwind-tables -fstrict-aliasing -fvisibility=hidden -fno-exceptions -fno-rtti \
+            -D_LIBUNWIND_DISABLE_VISIBILITY_ANNOTATIONS -D_LIBUNWIND_IS_NATIVE_ONLY=1 \
+            -I "$unwind_src/include" -march=mips32r2 -mabi=32 -msoft-float -mno-mips16 -c "$unwind_src/src/$src" -o "$unwind_obj/${src%.*}.o"
+    done
+    "$prefix-ar" rcs "$unwind_dir/libunwind.a" "$unwind_obj"/*.o
+    "$prefix-ar" t "$unwind_dir/libunwind.a" > "$bundle/unwind-members.txt"
+    (( $(wc -l < "$bundle/unwind-members.txt") == 8 ))
+    unwind_kind=rust-src
+else
+    echo 'No MIPS libunwind.a in the SDK or the pinned rust-src' >&2; exit 1
+fi
+export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS+=" -L native=$unwind_dir"
 printf '%s\n' 'int main(void) { return 0; }' | "$gcc" -march=mips32r2 -mabi=32 -msoft-float -static -no-pie -x c - -o "$work/reference"
 python3 "$here/guard.py" elf "$work/reference"
 timeout 15s qemu-mipsel -cpu 24Kc "$work/reference"
-rustup toolchain install "$nightly" --profile minimal --component rust-src
+# Prove the exact library resolves backtrace before the full client build.
+cat > "$work/unwind-probe.c" <<'EOF'
+#include <unwind.h>
+static _Unwind_Reason_Code step(struct _Unwind_Context *context, void *arg) {
+    (void)context;
+    if (arg) (*(unsigned *)arg)++;
+    return _URC_NO_REASON;
+}
+int main(void) {
+    unsigned frames = 0;
+    return _Unwind_Backtrace(step, &frames) || frames == 0;
+}
+EOF
+"$gcc" -march=mips32r2 -mabi=32 -msoft-float -mno-mips16 -static -no-pie -o "$work/unwind-probe" \
+    "$work/unwind-probe.c" -Wl,--trace-symbol=_Unwind_Backtrace -Wl,-Map="$work/unwind-probe.map" -L "$unwind_dir" -lunwind
+python3 "$here/guard.py" elf "$work/unwind-probe"
+grep -q "$unwind_dir/libunwind.a" "$work/unwind-probe.map"
+timeout 15s qemu-mipsel -cpu 24Kc "$work/unwind-probe"
+printf 'unwind_kind=%s\nunwind_sha256=%s\nunwind_source=%s\n' "$unwind_kind" \
+    "$(sha256sum "$unwind_dir/libunwind.a" | cut -d' ' -f1)" \
+    "$( [[ $unwind_kind == sdk ]] && printf 'SDK' || printf '%s' "$unwind_src" )" > "$bundle/unwind-info.txt"
 opts=(--manifest-path "$src/Cargo.toml" --target "$target" --no-default-features --features client,relay,ctrlc2)
 # Cargo may prune entries after the provider change. Never accept a new package identity/checksum.
 cargo "+$nightly" tree "${opts[@]}" --edges normal,build --prefix none --format '{p}' --color never > "$bundle/dependencies.txt"
@@ -71,9 +116,9 @@ cp "$src/Cargo.lock" "$bundle/Cargo.lock"
     printf 'recipe_commit=%s\n' "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
     printf 'source=anytls 0.5.4\nsource_crate_sha256=%s\nopenwrt_toolchain_sha256=%s\n' "$crate_sha" "$sdk_sha"
     rustc "+$nightly" -vV; cargo "+$nightly" -V; "$gcc" --version; qemu-mipsel --version
-    printf '%s\n' 'checks: ELF ABI, QEMU 24Kc version, offline config accept/reject' 'NOT tested: Padavan Linux 3.4, real TLS handshake, router memory, flash or forwarding.'
+    printf '%s\n' 'checks: ELF ABI, QEMU 24Kc version, libunwind backtrace, offline config accept/reject' 'NOT tested: Padavan Linux 3.4, real TLS handshake, router memory, flash or forwarding.'
 } > "$bundle/build-info.txt"
-(cd "$bundle" && sha256sum anytls-client abi.json Cargo.lock dependencies.txt build-info.txt > SHA256SUMS)
+(cd "$bundle" && sha256sum anytls-client abi.json Cargo.lock dependencies.txt build-info.txt unwind-info.txt unwind-members.txt > SHA256SUMS)
 mkdir "$out"
-tar -czf "$out/anytls-client-mipsel.tar.gz" -C "$bundle" anytls-client abi.json Cargo.lock dependencies.txt build-info.txt SHA256SUMS
+tar -czf "$out/anytls-client-mipsel.tar.gz" -C "$bundle" anytls-client abi.json Cargo.lock dependencies.txt build-info.txt unwind-info.txt unwind-members.txt SHA256SUMS
 (cd "$out" && sha256sum anytls-client-mipsel.tar.gz > anytls-client-mipsel.tar.gz.sha256)
